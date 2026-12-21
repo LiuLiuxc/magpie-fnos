@@ -1,0 +1,5 @@
+# 统一使用 LF 行尾；图片与 FPK 按二进制处理
+* text=auto eol=lf
+*.png binary
+*.PNG binary
+*.fpk binary
