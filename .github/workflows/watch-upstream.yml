@@ -1,0 +1,72 @@
+name: watch-upstream
+
+# 上游发布看门狗：GitHub 自带的 schedule 是 best-effort（高负载会延迟、甚至整次丢弃），
+# 实测 cron "*/5" 实际约 6 小时才触发一次。这里用一个长驻作业自己轮询：
+#   - 每 5 分钟查一次上游 latest release；本仓库还没有对应 tag 的 Release 就派发 auto-release
+#   - 作业跑到 5h45m 时派发自己（续链），配合 6 小时一次的 schedule 兜底
+# 只在 GitHub 的 runner 上跑，不依赖任何自有机器。
+
+on:
+  schedule:
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: watch-upstream
+  cancel-in-progress: false
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - name: Poll upstream and dispatch release
+        env:
+          GH_TOKEN: ${{ secrets.PATCHES_TOKEN }}
+          REPO: LiuLiuxc/magpie-fnos
+          UPSTREAM: yetone/magpie
+        run: |
+          set -euo pipefail
+          api=https://api.github.com
+          hdr=(-H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json" -H "User-Agent: magpie-watch")
+          deadline=$(( $(date +%s) + 20700 ))
+          while [ "$(date +%s)" -lt "${deadline}" ]; do
+            latest="$(curl -fsS -m 25 "${hdr[@]}" "${api}/repos/${UPSTREAM}/releases/latest" \
+              | python3 -c 'import sys,json;print(json.load(sys.stdin)["tag_name"])' || true)"
+            if [ -z "${latest}" ]; then
+              echo "$(date -Is) upstream lookup failed, retry later"
+              sleep 300
+              continue
+            fi
+            code="$(curl -s -o /dev/null -w '%{http_code}' -m 25 "${hdr[@]}" \
+              "${api}/repos/${REPO}/releases/tags/${latest}")"
+            if [ "${code}" != "200" ]; then
+              running="$(curl -fsS -m 25 "${hdr[@]}" \
+                "${api}/repos/${REPO}/actions/workflows/auto-release.yml/runs?status=in_progress&per_page=1" \
+                | python3 -c 'import sys,json;print(len(json.load(sys.stdin).get("workflow_runs",[])))' || echo 0)"
+              if [ "${running}" = "0" ]; then
+                echo "$(date -Is) dispatch auto-release for ${latest}"
+                curl -fsS -m 25 -X POST "${hdr[@]}" \
+                  "${api}/repos/${REPO}/actions/workflows/auto-release.yml/dispatches" \
+                  -d '{"ref":"main"}' >/dev/null || echo "dispatch failed"
+              fi
+            fi
+            sleep 300
+          done
+
+      - name: Renew watcher
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.PATCHES_TOKEN }}
+        run: |
+          set -euo pipefail
+          curl -fsS -m 30 -X POST \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            -H "User-Agent: magpie-watch" \
+            "https://api.github.com/repos/LiuLiuxc/magpie-fnos/actions/workflows/watch-upstream.yml/dispatches" \
+            -d '{"ref":"main"}' >/dev/null
+          echo "watcher renewed"
